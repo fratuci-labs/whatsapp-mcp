@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
-	go.mau.fi/whatsmeow v0.0.0-20261116124925-2ecca2c913b9
+	go.mau.fi/whatsmeow v0.0.0-20261214203855-46e3a362c919
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.62.0
 )
