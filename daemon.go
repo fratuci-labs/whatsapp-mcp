@@ -34,6 +34,7 @@ type Daemon struct {
 	cfg       Config
 	qrPath    string
 	cli       *whatsmeow.Client
+	newsAPI   newsletterAPI
 	msgStore  *MsgStore
 	container *sqlstore.Container
 
@@ -76,11 +77,12 @@ type ContactsRequest struct {
 }
 
 type MessagesRequest struct {
-	ChatJID  string `json:"chat_jid"`
-	Query    string `json:"query"`
-	AfterTS  int64  `json:"after_ts"`
-	BeforeTS int64  `json:"before_ts"`
-	Limit    int    `json:"limit"`
+	ChatJID        string `json:"chat_jid"`
+	Query          string `json:"query"`
+	AfterTS        int64  `json:"after_ts"`
+	BeforeTS       int64  `json:"before_ts"`
+	BeforeServerID int    `json:"before_server_id,omitempty"`
+	Limit          int    `json:"limit"`
 }
 
 type DownloadRequest struct {
@@ -103,6 +105,7 @@ type SendRequest struct {
 
 type SendResponse struct {
 	ID        string `json:"id"`
+	ServerID  int    `json:"server_id,omitempty"`
 	ChatJID   string `json:"chat_jid"`
 	Timestamp string `json:"timestamp"`
 }
@@ -199,6 +202,7 @@ func runDaemon(cfg Config) error {
 	})
 	mux.HandleFunc("/auth", d.httpAuth)
 	mux.HandleFunc("/chats", d.httpChats)
+	mux.HandleFunc("/channels", d.httpChannels)
 	mux.HandleFunc("/contacts", d.httpContacts)
 	mux.HandleFunc("/messages", d.httpMessages)
 	mux.HandleFunc("/download", d.httpDownload)
@@ -413,6 +417,15 @@ func (d *Daemon) syncMetadata(forceGroups bool) {
 				if pJID != "" {
 					_ = d.msgStore.UpsertContact(pJID, alt, p.DisplayName, "")
 				}
+			}
+		}
+	}
+
+	if newsletters, err := d.cli.GetSubscribedNewsletters(ctx); err == nil {
+		for _, nl := range newsletters {
+			rec := newsletterMetaToRecord(nl)
+			if rec.JID != "" {
+				_ = d.msgStore.UpsertChat(rec.JID, rec.Name, false, 0)
 			}
 		}
 	}
@@ -666,6 +679,15 @@ func (d *Daemon) httpContacts(w http.ResponseWriter, r *http.Request) {
 func (d *Daemon) httpMessages(w http.ResponseWriter, r *http.Request) {
 	var req MessagesRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if isNewsletterJID(req.ChatJID) {
+		payload, status, err := d.fetchNewsletterMessages(r.Context(), req)
+		if err != nil {
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, status, payload)
+		return
+	}
 	msgs, err := d.msgStore.QueryMessages(req.ChatJID, req.Query, req.AfterTS, req.BeforeTS, req.Limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -776,18 +798,71 @@ func (d *Daemon) httpSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "chat_jid and text are required")
 		return
 	}
-	if !d.cli.IsConnected() {
-		writeError(w, http.StatusServiceUnavailable, "WhatsApp client is not connected")
-		return
-	}
 	targetJID, err := types.ParseJID(req.ChatJID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid chat_jid: "+err.Error())
 		return
 	}
 
-	text, ctxInfo := buildOutgoingContext(d.msgStore, targetJID.ToNonAD().String(), req.Text, req.ReplyToID, req.Mentions)
+	if targetJID.Server == types.NewsletterServer {
+		nc := d.newsletterClient()
+		if nc == nil || !nc.IsConnected() {
+			writeError(w, http.StatusServiceUnavailable, "WhatsApp client is not connected")
+			return
+		}
+		text := req.Text
+		channelName := targetJID.ToNonAD().String()
+		if info, err := nc.GetNewsletterInfo(r.Context(), targetJID); err == nil && info != nil {
+			if info.ViewerMeta != nil && !canPublishToChannel(info) {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("cannot publish to channel %s: current account role is %s (OWNER or ADMIN required)", targetJID.ToNonAD().String(), normalizeChannelRole(info.ViewerMeta.Role)))
+				return
+			}
+			if name := strings.TrimSpace(info.ThreadMeta.Name.Text); name != "" {
+				channelName = name
+				if d.msgStore != nil {
+					_ = d.msgStore.UpsertChat(targetJID.ToNonAD().String(), name, false, 0)
+				}
+			}
+		}
+		waMsg := &waE2E.Message{
+			Conversation: proto.String(text),
+		}
+		resp, err := nc.SendMessage(r.Context(), targetJID, waMsg)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "SendMessage: "+err.Error())
+			return
+		}
+		myJID := targetJID.ToNonAD().String()
+		senderName := channelName
+		if d.cli != nil && d.cli.Store != nil && d.cli.Store.ID != nil {
+			myJID = d.cli.Store.ID.ToNonAD().String()
+			if d.cli.Store.PushName != "" {
+				senderName = d.cli.Store.PushName
+			}
+		}
+		rawOut, _ := proto.Marshal(waMsg)
+		if d.msgStore != nil {
+			_ = d.msgStore.UpsertMessage(
+				targetJID.ToNonAD().String(), resp.ID, resp.Timestamp.Unix(),
+				myJID, "", senderName, true,
+				"text", text, "", "", false, "", "", rawOut,
+			)
+		}
+		writeJSON(w, http.StatusOK, SendResponse{
+			ID:        resp.ID,
+			ServerID:  int(resp.ServerID),
+			ChatJID:   targetJID.ToNonAD().String(),
+			Timestamp: resp.Timestamp.Local().Format("2006-01-02 15:04:05"),
+		})
+		return
+	}
 
+	if d.cli == nil || !d.cli.IsConnected() {
+		writeError(w, http.StatusServiceUnavailable, "WhatsApp client is not connected")
+		return
+	}
+
+	text, ctxInfo := buildOutgoingContext(d.msgStore, targetJID.ToNonAD().String(), req.Text, req.ReplyToID, req.Mentions)
 	var waMsg *waE2E.Message
 	if ctxInfo != nil {
 		waMsg = &waE2E.Message{
@@ -809,18 +884,23 @@ func (d *Daemon) httpSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	myJID := ""
-	if d.cli.Store.ID != nil {
+	pushName := ""
+	if d.cli.Store != nil && d.cli.Store.ID != nil {
 		myJID = d.cli.Store.ID.ToNonAD().String()
+		pushName = d.cli.Store.PushName
 	}
 	rawOut, _ := proto.Marshal(waMsg)
-	_ = d.msgStore.UpsertMessage(
-		targetJID.ToNonAD().String(), resp.ID, resp.Timestamp.Unix(),
-		myJID, "", d.cli.Store.PushName, true,
-		"text", text, req.ReplyToID, "", false, "", "", rawOut,
-	)
+	if d.msgStore != nil {
+		_ = d.msgStore.UpsertMessage(
+			targetJID.ToNonAD().String(), resp.ID, resp.Timestamp.Unix(),
+			myJID, "", pushName, true,
+			"text", text, req.ReplyToID, "", false, "", "", rawOut,
+		)
+	}
 
 	writeJSON(w, http.StatusOK, SendResponse{
 		ID:        resp.ID,
+		ServerID:  int(resp.ServerID),
 		ChatJID:   targetJID.ToNonAD().String(),
 		Timestamp: resp.Timestamp.Local().Format("2006-01-02 15:04:05"),
 	})

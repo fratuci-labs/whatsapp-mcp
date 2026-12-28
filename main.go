@@ -26,10 +26,18 @@ type ListChatsInput struct {
 	Limit      int    `json:"limit,omitempty" jsonschema:"Max number of chats to return (default 50, max 200)."`
 }
 
+type ListChannelsInput struct {
+	Query       string `json:"query,omitempty" jsonschema:"Optional substring to filter WhatsApp Channels by name, description, or JID."`
+	Role        string `json:"role,omitempty" jsonschema:"Optional role filter: 'OWNER', 'ADMIN', 'SUBSCRIBER', or 'GUEST'."`
+	OnlyManaged bool   `json:"only_managed,omitempty" jsonschema:"If true, return only channels managed by the connected account (OWNER or ADMIN)."`
+	Limit       int    `json:"limit,omitempty" jsonschema:"Max number of channels to return (default 50, max 200)."`
+}
+
 type ReadMessagesInput struct {
-	ChatJID  string `json:"chat_jid" jsonschema:"Target chat or group JID (e.g. '120363000000000000@g.us' or '5511999999999@s.whatsapp.net')."`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Number of most recent messages to return in chronological order (default 30, max 200)."`
-	AfterISO string `json:"after_iso,omitempty" jsonschema:"Optional local timestamp filter 'YYYY-MM-DD HH:MM:SS' or RFC3339 to read messages at/after this time."`
+	ChatJID        string `json:"chat_jid" jsonschema:"Target chat, group, or channel JID (e.g. '120363000000000000@g.us', '5511999999999@s.whatsapp.net', or '120363000000000000@newsletter')."`
+	Limit          int    `json:"limit,omitempty" jsonschema:"Number of most recent messages/posts to return in chronological order (default 30, max 200)."`
+	AfterISO       string `json:"after_iso,omitempty" jsonschema:"Optional local timestamp filter 'YYYY-MM-DD HH:MM:SS' or RFC3339 to read messages at/after this time."`
+	BeforeServerID int    `json:"before_server_id,omitempty" jsonschema:"Optional server_id cursor for paginating older posts in a WhatsApp Channel (@newsletter)."`
 }
 
 type SearchMessagesInput struct {
@@ -50,10 +58,10 @@ type DownloadMediaInput struct {
 }
 
 type SendMessageInput struct {
-	ChatJID   string   `json:"chat_jid" jsonschema:"Recipient chat or group JID (e.g. '120363000000000000@g.us'). Only send when explicitly authorized by the user."`
-	Text      string   `json:"text" jsonschema:"Message text to send."`
-	ReplyToID string   `json:"reply_to_id,omitempty" jsonschema:"Optional message ID to quote/reply to natively."`
-	Mentions  []string `json:"mentions,omitempty" jsonschema:"Optional list of full participant JIDs or LIDs to mention (e.g. ['100000000000001@lid']). Clickable @tags are formatted automatically."`
+	ChatJID   string   `json:"chat_jid" jsonschema:"Recipient chat, group, or managed channel JID (e.g. '120363000000000000@g.us' or '120363000000000000@newsletter' when OWNER/ADMIN). Only send when explicitly authorized by the user."`
+	Text      string   `json:"text" jsonschema:"Message text to send or publish."`
+	ReplyToID string   `json:"reply_to_id,omitempty" jsonschema:"Optional message ID to quote/reply to natively (chats and groups)."`
+	Mentions  []string `json:"mentions,omitempty" jsonschema:"Optional list of full participant JIDs or LIDs to mention (e.g. ['100000000000001@lid']). Clickable @tags are formatted automatically (chats and groups)."`
 }
 
 func parseFlexibleTime(s string) int64 {
@@ -142,8 +150,24 @@ func runMCPServer(cfg Config) error {
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "wa_list_channels",
+		Description: "List WhatsApp Channels (@newsletter) followed or managed by the connected account, including JID, name, description, subscriber count, and role (OWNER, ADMIN, SUBSCRIBER).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ListChannelsInput) (*mcp.CallToolResult, any, error) {
+		var out map[string]any
+		if err := dc.call(ctx, http.MethodPost, "/channels", ChannelsRequest{
+			Query:       in.Query,
+			Role:        in.Role,
+			OnlyManaged: in.OnlyManaged,
+			Limit:       in.Limit,
+		}, &out); err != nil {
+			return nil, nil, err
+		}
+		return textResult(out)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "wa_read_messages",
-		Description: "Read recent messages from a WhatsApp chat or group in chronological order, with sender names resolved automatically (including @lid groups).",
+		Description: "Read recent messages from a WhatsApp chat, group, or Channel (@newsletter) in chronological order, with sender names resolved automatically (including @lid groups) and channel metrics (views, forwards, reactions).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReadMessagesInput) (*mcp.CallToolResult, any, error) {
 		limit := in.Limit
 		if limit <= 0 {
@@ -151,9 +175,10 @@ func runMCPServer(cfg Config) error {
 		}
 		var out map[string]any
 		if err := dc.call(ctx, http.MethodPost, "/messages", MessagesRequest{
-			ChatJID: in.ChatJID,
-			AfterTS: parseFlexibleTime(in.AfterISO),
-			Limit:   limit,
+			ChatJID:        in.ChatJID,
+			AfterTS:        parseFlexibleTime(in.AfterISO),
+			BeforeServerID: in.BeforeServerID,
+			Limit:          limit,
 		}, &out); err != nil {
 			return nil, nil, err
 		}
@@ -211,7 +236,7 @@ func runMCPServer(cfg Config) error {
 	if !cfg.ReadOnly {
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "wa_send_message",
-			Description: "Send a WhatsApp message to a contact or group, with optional native quote (reply_to_id) and clickable @lid/JID mentions. NEVER call without explicit user confirmation of recipient and content.",
+			Description: "Send a WhatsApp message to a contact, group, or managed Channel (@newsletter when OWNER/ADMIN), with optional native quote (reply_to_id) and clickable @lid/JID mentions for chats/groups. NEVER call without explicit user confirmation of recipient and content.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in SendMessageInput) (*mcp.CallToolResult, any, error) {
 			var out SendResponse
 			if err := dc.call(ctx, http.MethodPost, "/send", SendRequest{
@@ -276,6 +301,15 @@ func main() {
 			}
 			var out AuthResponse
 			if err := dc.call(ctx, http.MethodPost, "/auth", AuthRequest{Mode: "pair_phone", Phone: os.Args[2]}, &out); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				os.Exit(1)
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return
+		case "channels":
+			var out map[string]any
+			if err := dc.call(ctx, http.MethodPost, "/channels", ChannelsRequest{}, &out); err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				os.Exit(1)
 			}

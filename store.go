@@ -31,22 +31,26 @@ type ContactRecord struct {
 }
 
 type MessageRecord struct {
-	ID            string `json:"id"`
-	ChatJID       string `json:"chat_jid"`
-	ChatName      string `json:"chat_name,omitempty"`
-	Timestamp     int64  `json:"timestamp"`
-	DateTime      string `json:"datetime"`
-	SenderJID     string `json:"sender_jid"`
-	SenderAlt     string `json:"sender_alt,omitempty"`
-	SenderName    string `json:"sender_name,omitempty"`
-	IsFromMe      bool   `json:"is_from_me"`
-	Type          string `json:"type"`
-	Text          string `json:"text"`
-	ReplyToID     string `json:"reply_to_id,omitempty"`
-	ReplyToSender string `json:"reply_to_sender,omitempty"`
-	HasMedia      bool   `json:"has_media"`
-	MimeType      string `json:"mime_type,omitempty"`
-	FileName      string `json:"file_name,omitempty"`
+	ID             string         `json:"id"`
+	ServerID       int            `json:"server_id,omitempty"`
+	ChatJID        string         `json:"chat_jid"`
+	ChatName       string         `json:"chat_name,omitempty"`
+	Timestamp      int64          `json:"timestamp"`
+	DateTime       string         `json:"datetime"`
+	SenderJID      string         `json:"sender_jid"`
+	SenderAlt      string         `json:"sender_alt,omitempty"`
+	SenderName     string         `json:"sender_name,omitempty"`
+	IsFromMe       bool           `json:"is_from_me"`
+	Type           string         `json:"type"`
+	Text           string         `json:"text"`
+	ReplyToID      string         `json:"reply_to_id,omitempty"`
+	ReplyToSender  string         `json:"reply_to_sender,omitempty"`
+	HasMedia       bool           `json:"has_media"`
+	MimeType       string         `json:"mime_type,omitempty"`
+	FileName       string         `json:"file_name,omitempty"`
+	ViewsCount     int            `json:"views_count,omitempty"`
+	ForwardsCount  int            `json:"forwards_count,omitempty"`
+	ReactionCounts map[string]int `json:"reaction_counts,omitempty"`
 }
 
 func NewMsgStore(dbPath string) (*MsgStore, error) {

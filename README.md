@@ -16,8 +16,10 @@ Servidor **Model Context Protocol (MCP)** multiplataforma (**macOS, Linux e Wind
 - **Pareamento Flexível (MCP Inline + CLI)**:
   - Retorna a imagem do QR Code **nativamente dentro do protocolo MCP (`ImageContent` PNG)** na ferramenta `wa_status(mode="qr")`, além de salvar `qr.png` localmente e renderizar QR em Unicode no terminal (`whatsapp-mcp qr`).
   - Suporta pareamento por código de 8 dígitos (`mode="pair_phone"` ou `whatsapp-mcp pair <telefone>`), sem necessidade de câmera.
-- **Suporte Completo a Grupos `@lid`**: Resolução bidirecional de identificadores `@lid` ↔ `@s.whatsapp.net`, citações nativas (`reply_to_id`) e menções clicáveis automáticas.
-- **Modo Somente Leitura (`WHATSAPP_MCP_READ_ONLY=true`)**: Remove `wa_send_message` da superfície MCP e bloqueia `/send` diretamente no daemon (`HTTP 403`).
+- **Suporte Completo a Grupos `@lid` e Canais (`@newsletter`)**:
+  - Resolução bidirecional de identificadores `@lid` ↔ `@s.whatsapp.net`, citações nativas (`reply_to_id`) e menções clicáveis automáticas.
+  - Descoberta de **Canais do WhatsApp** seguidos ou administrados (`wa_list_channels`), leitura de publicações com métricas (`views_count`, `forwards_count`, `reaction_counts`) via `wa_read_messages` e publicação de texto em canais onde a conta é `OWNER` ou `ADMIN` via `wa_send_message`.
+- **Modo Somente Leitura (`WHATSAPP_MCP_READ_ONLY=true`)**: Remove `wa_send_message` da superfície MCP e bloqueia `/send` (chats, grupos e canais) diretamente no daemon (`HTTP 403`).
 
 ---
 
@@ -122,6 +124,9 @@ Quando `WHATSAPP_MCP_HOME` não é informado, os dados são salvos automaticamen
    # Verifica conexão e contagens sincronizadas
    whatsapp-mcp status
 
+   # Lista canais (@newsletter) seguidos e administrados
+   whatsapp-mcp channels
+
    # Encerra o daemon em background
    whatsapp-mcp stop
    ```
@@ -134,11 +139,14 @@ Quando `WHATSAPP_MCP_HOME` não é informado, os dados são salvos automaticamen
 |---|---|
 | `wa_status` | Verifica status da conexão e métricas do SQLite, ou inicia pareamento via `qr` (com `ImageContent` PNG) / `pair_phone` |
 | `wa_list_chats` | Lista ou filtra conversas individuais e grupos sincronizados |
-| `wa_read_messages` | Lê mensagens recentes em ordem cronológica com resolução automática de nomes e `@lid` |
+| `wa_list_channels` | Lista Canais do WhatsApp (`@newsletter`) seguidos ou administrados (`OWNER`, `ADMIN`, `SUBSCRIBER`), com filtro por nome, papel (`role`) ou `only_managed` |
+| `wa_read_messages` | Lê mensagens recentes de chats, grupos ou **Canais (`@newsletter`)** em ordem cronológica (com suporte a `before_server_id` e métricas de visualizações/encaminhamentos/reações em canais) |
 | `wa_search_messages` | Busca mensagens por texto ou nome do remetente em todas as conversas ou em um chat específico |
 | `wa_find_contacts` | Busca contatos locais ou consulta participantes ao vivo de um grupo (`group_jid`) com `@lid` exato |
 | `wa_download_media` | Descriptografa e baixa áudios (`.ogg`), imagens, vídeos, documentos e figurinhas |
-| `wa_send_message` | Envia mensagens com suporte a quote nativo (`reply_to_id`) e `@menções` clicáveis *(desativada se `WHATSAPP_MCP_READ_ONLY=true`)* |
+| `wa_send_message` | Envia mensagens para contatos, grupos (com quote nativo `reply_to_id` e `@menções` clicáveis) ou **Canais administrados (`@newsletter` quando `OWNER`/`ADMIN`)** *(desativada se `WHATSAPP_MCP_READ_ONLY=true`)* |
+
+> **Permissões em Canais (`@newsletter`):** A listagem (`wa_list_channels`) e leitura (`wa_read_messages`) funcionam para qualquer canal seguido ou administrado pela conta. A publicação via `wa_send_message` é permitida apenas em canais cujo papel da conta seja **`OWNER`** ou **`ADMIN`** (canais onde a conta é apenas `SUBSCRIBER` retornam `HTTP 403`, e `WHATSAPP_MCP_READ_ONLY=true` bloqueia qualquer publicação).
 
 ---
 

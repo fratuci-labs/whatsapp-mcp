@@ -12,8 +12,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	qrcode "github.com/skip2/go-qrcode"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -264,5 +266,239 @@ func TestAuthResultEmbedsInlinePNGAndConfigEnv(t *testing.T) {
 	cfg := loadConfig()
 	if cfg.BaseDir != tmp || !cfg.ReadOnly || cfg.LogLevel != "DEBUG" || cfg.RequestTimeout != 60*time.Second {
 		t.Fatalf("unexpected config from env: %+v", cfg)
+	}
+}
+
+type fakeNewsletterClient struct {
+	connected   bool
+	newsletters []*types.NewsletterMetadata
+	infoByJID   map[string]*types.NewsletterMetadata
+	msgsByJID   map[string][]*types.NewsletterMessage
+	lastParams  *whatsmeow.GetNewsletterMessagesParams
+	sentTo      types.JID
+	sentMsg     *waE2E.Message
+}
+
+func (f *fakeNewsletterClient) IsConnected() bool { return f.connected }
+
+func (f *fakeNewsletterClient) GetSubscribedNewsletters(_ context.Context) ([]*types.NewsletterMetadata, error) {
+	return f.newsletters, nil
+}
+
+func (f *fakeNewsletterClient) GetNewsletterInfo(_ context.Context, jid types.JID) (*types.NewsletterMetadata, error) {
+	if m, ok := f.infoByJID[jid.ToNonAD().String()]; ok {
+		return m, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func (f *fakeNewsletterClient) GetNewsletterMessages(_ context.Context, jid types.JID, params *whatsmeow.GetNewsletterMessagesParams) ([]*types.NewsletterMessage, error) {
+	f.lastParams = params
+	return f.msgsByJID[jid.ToNonAD().String()], nil
+}
+
+func (f *fakeNewsletterClient) SendMessage(_ context.Context, to types.JID, msg *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	f.sentTo = to
+	f.sentMsg = msg
+	return whatsmeow.SendResponse{
+		ID:        "CHAN-OUT-1",
+		ServerID:  42,
+		Timestamp: time.Unix(1700001000, 0),
+		Chat:      to,
+	}, nil
+}
+
+func TestChannelsListReadPublishAndReadOnly(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := NewMsgStore(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("NewMsgStore: %v", err)
+	}
+	defer ms.Close()
+
+	ownerJID := types.NewJID("120363000000000101", types.NewsletterServer)
+	subJID := types.NewJID("120363000000000202", types.NewsletterServer)
+
+	ownerMeta := &types.NewsletterMetadata{
+		ID:    ownerJID,
+		State: types.WrappedNewsletterState{Type: types.NewsletterStateActive},
+		ThreadMeta: types.NewsletterThreadMetadata{
+			Name:            types.NewsletterText{Text: "Release Announcements"},
+			Description:     types.NewsletterText{Text: "Official updates"},
+			SubscriberCount: 1250,
+			InviteCode:      "abc123",
+		},
+		ViewerMeta: &types.NewsletterViewerMetadata{
+			Role: types.NewsletterRoleOwner,
+			Mute: types.NewsletterMuteOff,
+		},
+	}
+	subMeta := &types.NewsletterMetadata{
+		ID:    subJID,
+		State: types.WrappedNewsletterState{Type: types.NewsletterStateActive},
+		ThreadMeta: types.NewsletterThreadMetadata{
+			Name:            types.NewsletterText{Text: "Tech News Daily"},
+			Description:     types.NewsletterText{Text: "Industry digest"},
+			SubscriberCount: 9000,
+		},
+		ViewerMeta: &types.NewsletterViewerMetadata{
+			Role: types.NewsletterRoleSubscriber,
+			Mute: types.NewsletterMuteOn,
+		},
+	}
+
+	fake := &fakeNewsletterClient{
+		connected:   true,
+		newsletters: []*types.NewsletterMetadata{subMeta, ownerMeta},
+		infoByJID: map[string]*types.NewsletterMetadata{
+			ownerJID.String(): ownerMeta,
+			subJID.String():   subMeta,
+		},
+		msgsByJID: map[string][]*types.NewsletterMessage{
+			ownerJID.String(): {
+				{
+					MessageServerID: 12,
+					MessageID:       "",
+					Type:            "text",
+					Timestamp:       time.Unix(1700000200, 0),
+					ViewsCount:      480,
+					ForwardsCount:   14,
+					ReactionCounts:  map[string]int{"🚀": 25},
+					Message:         &waE2E.Message{Conversation: proto.String("v1.1.0 is live")},
+				},
+				{
+					MessageServerID: 11,
+					MessageID:       "POST-11",
+					Type:            "text",
+					Timestamp:       time.Unix(1700000100, 0),
+					ViewsCount:      320,
+					Message:         &waE2E.Message{Conversation: proto.String("Maintenance window")},
+				},
+			},
+		},
+	}
+
+	listener, ep, cleanup, err := listenDaemonIPC(dataDir)
+	if err != nil {
+		t.Fatalf("listenDaemonIPC: %v", err)
+	}
+	defer cleanup()
+
+	cfg := Config{
+		BaseDir:        tmp,
+		DataDir:        dataDir,
+		MediaDir:       filepath.Join(tmp, "media"),
+		ReadOnly:       false,
+		LogLevel:       "WARN",
+		RequestTimeout: 5 * time.Second,
+	}
+	d := &Daemon{cfg: cfg, newsAPI: fake, msgStore: ms}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/channels", d.httpChannels)
+	mux.HandleFunc("/messages", d.httpMessages)
+	mux.HandleFunc("/send", d.httpSend)
+
+	srv := &http.Server{Handler: authMiddleware(ep.Token, mux)}
+	go func() { _ = srv.Serve(listener) }()
+	defer srv.Shutdown(context.Background())
+
+	dc := newDaemonClient(cfg)
+	ctx := context.Background()
+
+	// 1. List all channels sorted by role (OWNER first, then SUBSCRIBER)
+	var listOut struct {
+		Channels []ChannelRecord `json:"channels"`
+		Total    int             `json:"total"`
+	}
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/channels", ChannelsRequest{}, &listOut); err != nil {
+		t.Fatalf("/channels failed: %v", err)
+	}
+	if listOut.Total != 2 || len(listOut.Channels) != 2 {
+		t.Fatalf("expected 2 channels, got %+v", listOut)
+	}
+	if listOut.Channels[0].Role != "OWNER" || listOut.Channels[0].JID != ownerJID.String() {
+		t.Fatalf("expected OWNER channel first, got %+v", listOut.Channels[0])
+	}
+	if listOut.Channels[1].Role != "SUBSCRIBER" || !listOut.Channels[1].Muted {
+		t.Fatalf("expected muted SUBSCRIBER channel second, got %+v", listOut.Channels[1])
+	}
+
+	// 2. Filter only_managed=true
+	var managedOut struct {
+		Channels []ChannelRecord `json:"channels"`
+	}
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/channels", ChannelsRequest{OnlyManaged: true}, &managedOut); err != nil {
+		t.Fatalf("/channels only_managed failed: %v", err)
+	}
+	if len(managedOut.Channels) != 1 || managedOut.Channels[0].Name != "Release Announcements" {
+		t.Fatalf("unexpected managed channels: %+v", managedOut.Channels)
+	}
+
+	// 3. Read channel posts via /messages (@newsletter auto-detection)
+	var readOut struct {
+		Channel  *ChannelRecord  `json:"channel"`
+		Messages []MessageRecord `json:"messages"`
+	}
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/messages", MessagesRequest{
+		ChatJID:        ownerJID.String(),
+		BeforeServerID: 20,
+		Limit:          10,
+	}, &readOut); err != nil {
+		t.Fatalf("/messages for channel failed: %v", err)
+	}
+	if fake.lastParams == nil || fake.lastParams.Before != 20 || fake.lastParams.Count != 10 {
+		t.Fatalf("unexpected GetNewsletterMessagesParams: %+v", fake.lastParams)
+	}
+	if readOut.Channel == nil || readOut.Channel.SubscriberCount != 1250 {
+		t.Fatalf("expected channel metadata in response, got %+v", readOut.Channel)
+	}
+	if len(readOut.Messages) != 2 {
+		t.Fatalf("expected 2 channel messages, got %d", len(readOut.Messages))
+	}
+	// Chronological order: server_id 11 first, then 12 (with fallback ID "12")
+	if readOut.Messages[0].ID != "POST-11" || readOut.Messages[1].ID != "12" || readOut.Messages[1].ViewsCount != 480 || readOut.Messages[1].ReactionCounts["🚀"] != 25 {
+		t.Fatalf("unexpected channel messages: %+v", readOut.Messages)
+	}
+
+	// Cached posts should also be searchable in local SQLite
+	cached, err := ms.QueryMessages(ownerJID.String(), "v1.1.0", 0, 0, 10)
+	if err != nil || len(cached) != 1 {
+		t.Fatalf("expected cached channel message searchable via SQLite, got len=%d err=%v", len(cached), err)
+	}
+
+	// 4. Publishing to a SUBSCRIBER-only channel must be rejected with 403
+	err = dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send", SendRequest{
+		ChatJID: subJID.String(),
+		Text:    "unauthorized post",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "OWNER or ADMIN required") {
+		t.Fatalf("expected role forbidden error for SUBSCRIBER channel, got %v", err)
+	}
+
+	// 5. Publishing to an OWNER channel succeeds and returns ServerID
+	var sendOut SendResponse
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send", SendRequest{
+		ChatJID: ownerJID.String(),
+		Text:    "Hello subscribers!",
+	}, &sendOut); err != nil {
+		t.Fatalf("publish to OWNER channel failed: %v", err)
+	}
+	if sendOut.ID != "CHAN-OUT-1" || sendOut.ServerID != 42 || fake.sentMsg.GetConversation() != "Hello subscribers!" {
+		t.Fatalf("unexpected channel publish response: %+v msg=%+v", sendOut, fake.sentMsg)
+	}
+
+	// 6. ReadOnly mode must block channel publishing with HTTP 403
+	d.cfg.ReadOnly = true
+	err = dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send", SendRequest{
+		ChatJID: ownerJID.String(),
+		Text:    "blocked in read-only",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "WHATSAPP_MCP_READ_ONLY") {
+		t.Fatalf("expected read-only rejection for channel publish, got %v", err)
 	}
 }
