@@ -64,6 +64,17 @@ type SendMessageInput struct {
 	Mentions  []string `json:"mentions,omitempty" jsonschema:"Optional list of full participant JIDs or LIDs to mention (e.g. ['100000000000001@lid']). Clickable @tags are formatted automatically (chats and groups)."`
 }
 
+type SendMediaInput struct {
+	ChatJID   string   `json:"chat_jid" jsonschema:"Recipient chat, group, or managed channel JID (e.g. '120363000000000000@g.us' or '120363000000000000@newsletter' when OWNER/ADMIN). Only send when explicitly authorized by the user."`
+	FilePath  string   `json:"file_path" jsonschema:"Absolute path to the local image, document, audio, or video file to upload and send."`
+	MediaType string   `json:"media_type,omitempty" jsonschema:"Optional media type override: 'auto' (default, inferred from extension/content), 'image', 'document', 'audio', or 'video'."`
+	Caption   string   `json:"caption,omitempty" jsonschema:"Optional caption text for image, video, or document messages."`
+	FileName  string   `json:"file_name,omitempty" jsonschema:"Optional display filename for document attachments (defaults to basename of file_path)."`
+	PTT       *bool    `json:"ptt,omitempty" jsonschema:"Optional voice-note flag for audio files (defaults to true for .ogg/.opus, false otherwise)."`
+	ReplyToID string   `json:"reply_to_id,omitempty" jsonschema:"Optional message ID to quote/reply to natively (chats and groups)."`
+	Mentions  []string `json:"mentions,omitempty" jsonschema:"Optional list of full participant JIDs or LIDs to mention in caption (chats and groups)."`
+}
+
 func parseFlexibleTime(s string) int64 {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -249,6 +260,26 @@ func runMCPServer(cfg Config) error {
 			}
 			return textResult(out)
 		})
+
+		mcp.AddTool(srv, &mcp.Tool{
+			Name:        "wa_send_media",
+			Description: "Upload and send an image, document (PDF, etc.), audio (PTT .ogg/opus, .mp3, .m4a), or video to a contact, group, or managed Channel (@newsletter when OWNER/ADMIN). NEVER call without explicit user confirmation of recipient and local file path.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in SendMediaInput) (*mcp.CallToolResult, any, error) {
+			var out SendMediaResponse
+			if err := dc.call(ctx, http.MethodPost, "/send-media", SendMediaRequest{
+				ChatJID:   in.ChatJID,
+				FilePath:  in.FilePath,
+				MediaType: in.MediaType,
+				Caption:   in.Caption,
+				FileName:  in.FileName,
+				PTT:       in.PTT,
+				ReplyToID: in.ReplyToID,
+				Mentions:  in.Mentions,
+			}, &out); err != nil {
+				return nil, nil, err
+			}
+			return textResult(out)
+		})
 	}
 
 	return srv.Run(context.Background(), &mcp.StdioTransport{})
@@ -310,6 +341,27 @@ func main() {
 		case "channels":
 			var out map[string]any
 			if err := dc.call(ctx, http.MethodPost, "/channels", ChannelsRequest{}, &out); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				os.Exit(1)
+			}
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return
+		case "send-media":
+			if len(os.Args) < 4 {
+				fmt.Fprintln(os.Stderr, "usage: whatsapp-mcp send-media <chat_jid> <file_path> [caption]")
+				os.Exit(1)
+			}
+			caption := ""
+			if len(os.Args) > 4 {
+				caption = strings.Join(os.Args[4:], " ")
+			}
+			var out SendMediaResponse
+			if err := dc.call(ctx, http.MethodPost, "/send-media", SendMediaRequest{
+				ChatJID:  os.Args[2],
+				FilePath: os.Args[3],
+				Caption:  caption,
+			}, &out); err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
 				os.Exit(1)
 			}

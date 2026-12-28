@@ -502,3 +502,248 @@ func TestChannelsListReadPublishAndReadOnly(t *testing.T) {
 		t.Fatalf("expected read-only rejection for channel publish, got %v", err)
 	}
 }
+
+type fakeMediaClient struct {
+	connected           bool
+	infoByJID           map[string]*types.NewsletterMetadata
+	uploadCalls         int
+	uploadChannelCalls  int
+	lastUploadMediaType whatsmeow.MediaType
+	lastSentTo          types.JID
+	lastSentMsg         *waE2E.Message
+	lastExtra           []whatsmeow.SendRequestExtra
+}
+
+func (f *fakeMediaClient) IsConnected() bool { return f.connected }
+
+func (f *fakeMediaClient) Upload(_ context.Context, plaintext []byte, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	f.uploadCalls++
+	f.lastUploadMediaType = appInfo
+	return whatsmeow.UploadResponse{
+		URL:           "https://mmg.whatsapp.net/encrypted/media",
+		DirectPath:    "/v/t62/encrypted",
+		MediaKey:      []byte("0123456789abcdef0123456789abcdef"),
+		FileEncSHA256: []byte("enc-sha-256"),
+		FileSHA256:    []byte("plain-sha-256"),
+		FileLength:    uint64(len(plaintext)),
+	}, nil
+}
+
+func (f *fakeMediaClient) UploadNewsletter(_ context.Context, data []byte, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	f.uploadChannelCalls++
+	f.lastUploadMediaType = appInfo
+	return whatsmeow.UploadResponse{
+		URL:        "https://mmg.whatsapp.net/newsletter/media",
+		DirectPath: "/o1/v/t24/newsletter",
+		Handle:     "newsletter-media-handle-123",
+		FileSHA256: []byte("plain-sha-256"),
+		FileLength: uint64(len(data)),
+	}, nil
+}
+
+func (f *fakeMediaClient) GetNewsletterInfo(_ context.Context, jid types.JID) (*types.NewsletterMetadata, error) {
+	if m, ok := f.infoByJID[jid.ToNonAD().String()]; ok {
+		return m, nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func (f *fakeMediaClient) SendMessage(_ context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	f.lastSentTo = to
+	f.lastSentMsg = msg
+	f.lastExtra = extra
+	serverID := 0
+	if to.Server == types.NewsletterServer {
+		serverID = 99
+	}
+	return whatsmeow.SendResponse{
+		ID:        "MEDIA-OUT-1",
+		ServerID:  serverID,
+		Timestamp: time.Unix(1700002000, 0),
+		Chat:      to,
+	}, nil
+}
+
+func TestSendMediaChatsChannelsAndReadOnly(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := NewMsgStore(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("NewMsgStore: %v", err)
+	}
+	defer ms.Close()
+
+	// Create sample local media files (valid PNG, PDF, OGG, MP4)
+	pngPath := filepath.Join(tmp, "sample.png")
+	if err := qrcode.WriteFile("whatsapp-mcp-media-test", qrcode.Medium, 128, pngPath); err != nil {
+		t.Fatalf("WriteFile sample.png: %v", err)
+	}
+	pdfPath := filepath.Join(tmp, "report.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\n%test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oggPath := filepath.Join(tmp, "voice.ogg")
+	if err := os.WriteFile(oggPath, []byte("OggS\x00\x02fake-opus-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mp4Path := filepath.Join(tmp, "clip.mp4")
+	if err := os.WriteFile(mp4Path, []byte("\x00\x00\x00\x18ftypmp42fake-video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify auto-detection and explicit override
+	kind, mimeType, waType, ptt, err := detectMediaKindAndMime(oggPath, "", []byte("OggS"))
+	if err != nil || kind != "audio" || mimeType != "audio/ogg; codecs=opus" || waType != whatsmeow.MediaAudio || !ptt {
+		t.Fatalf("unexpected ogg detection: kind=%s mime=%s wa=%s ptt=%v err=%v", kind, mimeType, waType, ptt, err)
+	}
+	kind, mimeType, waType, _, err = detectMediaKindAndMime(pngPath, "document", []byte("png"))
+	if err != nil || kind != "document" || mimeType != "image/png" || waType != whatsmeow.MediaDocument {
+		t.Fatalf("unexpected explicit document override: kind=%s mime=%s wa=%s err=%v", kind, mimeType, waType, err)
+	}
+	kind, mimeType, waType, _, err = detectMediaKindAndMime(mp4Path, "auto", []byte("mp4"))
+	if err != nil || kind != "video" || mimeType != "video/mp4" || waType != whatsmeow.MediaVideo {
+		t.Fatalf("unexpected mp4 detection: kind=%s mime=%s wa=%s err=%v", kind, mimeType, waType, err)
+	}
+
+	ownerJID := types.NewJID("120363000000000101", types.NewsletterServer)
+	subJID := types.NewJID("120363000000000202", types.NewsletterServer)
+	groupJID := "120363000000000000@g.us"
+
+	fake := &fakeMediaClient{
+		connected: true,
+		infoByJID: map[string]*types.NewsletterMetadata{
+			ownerJID.String(): {
+				ID:         ownerJID,
+				ThreadMeta: types.NewsletterThreadMetadata{Name: types.NewsletterText{Text: "Teste"}},
+				ViewerMeta: &types.NewsletterViewerMetadata{Role: types.NewsletterRoleOwner},
+			},
+			subJID.String(): {
+				ID:         subJID,
+				ThreadMeta: types.NewsletterThreadMetadata{Name: types.NewsletterText{Text: "Read Only Channel"}},
+				ViewerMeta: &types.NewsletterViewerMetadata{Role: types.NewsletterRoleSubscriber},
+			},
+		},
+	}
+
+	listener, ep, cleanup, err := listenDaemonIPC(dataDir)
+	if err != nil {
+		t.Fatalf("listenDaemonIPC: %v", err)
+	}
+	defer cleanup()
+
+	cfg := Config{
+		BaseDir:        tmp,
+		DataDir:        dataDir,
+		MediaDir:       filepath.Join(tmp, "media"),
+		ReadOnly:       false,
+		LogLevel:       "WARN",
+		RequestTimeout: 5 * time.Second,
+	}
+	d := &Daemon{cfg: cfg, mediaAPI: fake, msgStore: ms}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/send-media", d.httpSendMedia)
+
+	srv := &http.Server{Handler: authMiddleware(ep.Token, mux)}
+	go func() { _ = srv.Serve(listener) }()
+	defer srv.Shutdown(context.Background())
+
+	dc := newDaemonClient(cfg)
+	ctx := context.Background()
+
+	// 1. Send image to group (encrypted cli.Upload + dimensions + @lid mention)
+	var groupOut SendMediaResponse
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  groupJID,
+		FilePath: pngPath,
+		Caption:  "Architecture diagram @100000000000001@lid",
+		Mentions: []string{"100000000000001@lid"},
+	}, &groupOut); err != nil {
+		t.Fatalf("send image to group failed: %v", err)
+	}
+	if fake.uploadCalls != 1 || fake.uploadChannelCalls != 0 || fake.lastUploadMediaType != whatsmeow.MediaImage {
+		t.Fatalf("expected encrypted MediaImage upload, got calls=%d ch=%d type=%s", fake.uploadCalls, fake.uploadChannelCalls, fake.lastUploadMediaType)
+	}
+	imgMsg := fake.lastSentMsg.GetImageMessage()
+	if imgMsg == nil || len(imgMsg.MediaKey) == 0 || len(imgMsg.FileEncSHA256) == 0 || imgMsg.GetWidth() != 128 || imgMsg.GetHeight() != 128 {
+		t.Fatalf("unexpected group ImageMessage: %+v", imgMsg)
+	}
+	if imgMsg.GetContextInfo() == nil || len(imgMsg.GetContextInfo().MentionedJID) != 1 || strings.Contains(imgMsg.GetCaption(), "@lid") {
+		t.Fatalf("expected normalized caption mention in group ImageMessage, got caption=%q ctx=%+v", imgMsg.GetCaption(), imgMsg.GetContextInfo())
+	}
+
+	// 2. Publish image to OWNER channel (unencrypted UploadNewsletter + MediaHandle, no MediaKey)
+	var chanImgOut SendMediaResponse
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  ownerJID.String(),
+		FilePath: pngPath,
+		Caption:  "Channel banner",
+	}, &chanImgOut); err != nil {
+		t.Fatalf("publish image to channel failed: %v", err)
+	}
+	if fake.uploadChannelCalls != 1 || chanImgOut.ServerID != 99 || chanImgOut.MediaType != "image" {
+		t.Fatalf("unexpected channel image response: %+v chCalls=%d", chanImgOut, fake.uploadChannelCalls)
+	}
+	chImg := fake.lastSentMsg.GetImageMessage()
+	if chImg == nil || len(chImg.MediaKey) != 0 || len(chImg.FileEncSHA256) != 0 {
+		t.Fatalf("channel ImageMessage must not include MediaKey/FileEncSHA256: %+v", chImg)
+	}
+	if len(fake.lastExtra) != 1 || fake.lastExtra[0].MediaHandle != "newsletter-media-handle-123" {
+		t.Fatalf("expected SendRequestExtra.MediaHandle for channel upload, got %+v", fake.lastExtra)
+	}
+
+	// 3. Publish PDF document and OGG PTT audio to OWNER channel
+	var chanDocOut SendMediaResponse
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  ownerJID.String(),
+		FilePath: pdfPath,
+		Caption:  "Monthly report",
+	}, &chanDocOut); err != nil {
+		t.Fatalf("publish document to channel failed: %v", err)
+	}
+	if chanDocOut.MediaType != "document" || chanDocOut.MimeType != "application/pdf" || fake.lastSentMsg.GetDocumentMessage().GetFileName() != "report.pdf" {
+		t.Fatalf("unexpected channel document response: %+v", chanDocOut)
+	}
+
+	var chanAudOut SendMediaResponse
+	if err := dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  ownerJID.String(),
+		FilePath: oggPath,
+	}, &chanAudOut); err != nil {
+		t.Fatalf("publish audio to channel failed: %v", err)
+	}
+	if chanAudOut.MediaType != "audio" || !fake.lastSentMsg.GetAudioMessage().GetPTT() {
+		t.Fatalf("expected PTT audio message, got out=%+v msg=%+v", chanAudOut, fake.lastSentMsg.GetAudioMessage())
+	}
+
+	// 4. Publishing media to SUBSCRIBER channel must be rejected with 403
+	err = dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  subJID.String(),
+		FilePath: pngPath,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "OWNER or ADMIN required") {
+		t.Fatalf("expected role forbidden error for SUBSCRIBER channel media, got %v", err)
+	}
+
+	// 5. Missing file must return 400
+	err = dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  groupJID,
+		FilePath: filepath.Join(tmp, "does-not-exist.png"),
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "stat file_path") {
+		t.Fatalf("expected missing file error, got %v", err)
+	}
+
+	// 6. ReadOnly mode must reject /send-media with HTTP 403
+	d.cfg.ReadOnly = true
+	err = dc.doWithEndpoint(ctx, ep, http.MethodPost, "/send-media", SendMediaRequest{
+		ChatJID:  ownerJID.String(),
+		FilePath: pngPath,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "WHATSAPP_MCP_READ_ONLY") {
+		t.Fatalf("expected read-only rejection for /send-media, got %v", err)
+	}
+}

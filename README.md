@@ -18,8 +18,9 @@ Servidor **Model Context Protocol (MCP)** multiplataforma (**macOS, Linux e Wind
   - Suporta pareamento por código de 8 dígitos (`mode="pair_phone"` ou `whatsapp-mcp pair <telefone>`), sem necessidade de câmera.
 - **Suporte Completo a Grupos `@lid` e Canais (`@newsletter`)**:
   - Resolução bidirecional de identificadores `@lid` ↔ `@s.whatsapp.net`, citações nativas (`reply_to_id`) e menções clicáveis automáticas.
-  - Descoberta de **Canais do WhatsApp** seguidos ou administrados (`wa_list_channels`), leitura de publicações com métricas (`views_count`, `forwards_count`, `reaction_counts`) via `wa_read_messages` e publicação de texto em canais onde a conta é `OWNER` ou `ADMIN` via `wa_send_message`.
-- **Modo Somente Leitura (`WHATSAPP_MCP_READ_ONLY=true`)**: Remove `wa_send_message` da superfície MCP e bloqueia `/send` (chats, grupos e canais) diretamente no daemon (`HTTP 403`).
+  - Descoberta de **Canais do WhatsApp** seguidos ou administrados (`wa_list_channels`), leitura de publicações com métricas (`views_count`, `forwards_count`, `reaction_counts`) via `wa_read_messages` e publicação de texto (`wa_send_message`) ou mídias (`wa_send_media`) em canais onde a conta é `OWNER` ou `ADMIN`.
+- **Envio de Mídias, Áudios e Documentos (`wa_send_media`)**: Upload criptografado (`cli.Upload`) para chats/grupos e upload nativo de canais (`cli.UploadNewsletter` + `MediaHandle`) para imagens, documentos (PDF, etc.), áudios (PTT `.ogg/opus`, `.mp3`, `.m4a`) e vídeos (`.mp4`), com detecção automática de tipo e MIME.
+- **Modo Somente Leitura (`WHATSAPP_MCP_READ_ONLY=true`)**: Remove `wa_send_message` e `wa_send_media` da superfície MCP e bloqueia `/send` e `/send-media` (chats, grupos e canais) diretamente no daemon (`HTTP 403`).
 
 ---
 
@@ -127,6 +128,9 @@ Quando `WHATSAPP_MCP_HOME` não é informado, os dados são salvos automaticamen
    # Lista canais (@newsletter) seguidos e administrados
    whatsapp-mcp channels
 
+   # Envia imagem, documento, áudio ou vídeo para um chat, grupo ou canal administrado
+   whatsapp-mcp send-media <chat_jid> /caminho/arquivo.png "Legenda opcional"
+
    # Encerra o daemon em background
    whatsapp-mcp stop
    ```
@@ -144,9 +148,10 @@ Quando `WHATSAPP_MCP_HOME` não é informado, os dados são salvos automaticamen
 | `wa_search_messages` | Busca mensagens por texto ou nome do remetente em todas as conversas ou em um chat específico |
 | `wa_find_contacts` | Busca contatos locais ou consulta participantes ao vivo de um grupo (`group_jid`) com `@lid` exato |
 | `wa_download_media` | Descriptografa e baixa áudios (`.ogg`), imagens, vídeos, documentos e figurinhas |
-| `wa_send_message` | Envia mensagens para contatos, grupos (com quote nativo `reply_to_id` e `@menções` clicáveis) ou **Canais administrados (`@newsletter` quando `OWNER`/`ADMIN`)** *(desativada se `WHATSAPP_MCP_READ_ONLY=true`)* |
+| `wa_send_message` | Envia mensagens de texto para contatos, grupos (com quote nativo `reply_to_id` e `@menções` clicáveis) ou **Canais administrados (`@newsletter` quando `OWNER`/`ADMIN`)** *(desativada se `WHATSAPP_MCP_READ_ONLY=true`)* |
+| `wa_send_media` | Faz upload e envia **imagens, documentos (PDF, etc.), áudios (PTT `.ogg/opus`, `.mp3`, `.m4a`) ou vídeos** para contatos, grupos (`cli.Upload`) ou **Canais administrados (`@newsletter` via `cli.UploadNewsletter`)**, com detecção automática de tipo (`media_type="auto"`), legenda, `reply_to_id` e `mentions` *(desativada se `WHATSAPP_MCP_READ_ONLY=true`)* |
 
-> **Permissões em Canais (`@newsletter`):** A listagem (`wa_list_channels`) e leitura (`wa_read_messages`) funcionam para qualquer canal seguido ou administrado pela conta. A publicação via `wa_send_message` é permitida apenas em canais cujo papel da conta seja **`OWNER`** ou **`ADMIN`** (canais onde a conta é apenas `SUBSCRIBER` retornam `HTTP 403`, e `WHATSAPP_MCP_READ_ONLY=true` bloqueia qualquer publicação).
+> **Permissões em Canais (`@newsletter`):** A listagem (`wa_list_channels`) e leitura (`wa_read_messages`) funcionam para qualquer canal seguido ou administrado pela conta. A publicação via `wa_send_message` ou `wa_send_media` é permitida apenas em canais cujo papel da conta seja **`OWNER`** ou **`ADMIN`** (canais onde a conta é apenas `SUBSCRIBER` retornam `HTTP 403`, e `WHATSAPP_MCP_READ_ONLY=true` bloqueia qualquer publicação).
 
 ---
 

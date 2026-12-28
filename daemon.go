@@ -35,6 +35,7 @@ type Daemon struct {
 	qrPath    string
 	cli       *whatsmeow.Client
 	newsAPI   newsletterAPI
+	mediaAPI  mediaAPI
 	msgStore  *MsgStore
 	container *sqlstore.Container
 
@@ -207,6 +208,7 @@ func runDaemon(cfg Config) error {
 	mux.HandleFunc("/messages", d.httpMessages)
 	mux.HandleFunc("/download", d.httpDownload)
 	mux.HandleFunc("/send", d.httpSend)
+	mux.HandleFunc("/send-media", d.httpSendMedia)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, daemonSignals()...)
